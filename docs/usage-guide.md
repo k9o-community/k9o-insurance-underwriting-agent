@@ -1,8 +1,12 @@
 # Insurance Underwriting Agent: usage guide
 
-This guide is for integrators and operators. Each task starts from an installed extension and ends in a result you can see. The placeholders (`<gateway-url>`, `<project-slug>`, `<application-id>`, `<record-id>`, `<pending-change-id>`) are defined in the [README](README.md#8-placeholders). The snippets read an operator token from the `K9O_OPERATOR_TOKEN` environment variable, the shell snippets from `OPERATOR_TOKEN`.
+This guide is for integrators and operators. Each task starts from an installed extension and ends in a result you can see. The placeholders (`<gateway-url>`, `<project-slug>`, `<application-id>`, `<record-id>`, `<pending-change-id>`) are defined in the [README](README.md#2-requirements). Every snippet reads an operator token from the `OPERATOR_TOKEN` environment variable.
 
 Operators reach this extension only through the extension forwarder, signed in with a Console or CLI session. A personal access token is refused.
+
+## Updating to 1.6.9
+
+Version 1.6.8 shows the recommendation and premium before anyone approves them. Update, and treat any figure taken from a run reply as unapproved.
 
 ## Contents
 
@@ -37,11 +41,11 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Optional: call [`POST /applications`](api-reference.md#post-applications). It checks the application against the limits in the [README](README.md#7-limits) and returns a new `application_id` at stage `application_received`. It stores nothing. You can skip it and use an id of your own, 1 to 128 characters.
+1. Optional: call [`POST /applications`](api-reference.md#post-applications). It checks the application against the limits in the [README](README.md#6-limits) and returns a new `application_id` at stage `application_received`. It stores nothing. You can skip it and use an id of your own, 1 to 128 characters.
 2. Call [`POST /applications/<application-id>/run`](api-reference.md#post-applicationsapplication-idrun) with that `<application-id>`. The body carries the whole application: `line` (`pc`, `life`, `health` or `commercial`, required), `applicant_name` (required), and optionally `state_code`, `coverage_amount`, `risk_factors` and `supporting_data`. Supporting data (credit score, claims history, property records, motor vehicle record points, medical records) comes only from this object. The agent fetches none of it and infers none of it.
-3. Copy `record_id` and `pending_change_id` from the response.
+3. Copy `pending_change_id` from the response.
 
-**Check.** `status` is `queued` and `current_stage` is `decision_proposed`. `supporting_data.absent` lists every item the line uses that you did not send, and `supporting_data.statement` says so in words. `premium_estimate` is a monthly range in cents, labelled `estimate for underwriter review, not a rated premium`: the underwriter sets the premium, and the agent never binds, collects or issues.
+**Check.** The response holds `application_id`, `status` (`queued`) and `pending_change_id`, and none of the result: it is read after approval (task 2). The premium estimate there is a monthly range in cents, labelled `estimate for underwriter review, not a rated premium`: the underwriter sets the premium, and the agent never binds, collects or issues.
 
 **When it goes wrong.**
 
@@ -51,9 +55,22 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 - `409` `INSURANCE_UNDERWRITING_AGENT_MODEL_NOT_ALLOWED`: the default model is not on the allowed models. An admin corrects `default_inference_model` or `inference_models_allowlist`.
 - `502` `INSURANCE_UNDERWRITING_AGENT_INFERENCE_FAILED`: the model call failed and nothing was proposed. Run again.
 - `502` `INSURANCE_UNDERWRITING_AGENT_WRITE_FAILED`: the proposal was not queued. Check Approvals for a pending change before you run again.
-- `recommendation` is `refer` and `narrative` is raw text: the model's answer could not be read as JSON. The stored proposal would hold that text. Do not approve it; run again.
+- `422` `INSURANCE_UNDERWRITING_AGENT_MODEL_OUTPUT_INVALID`: a model answer did not pass validation and nothing was proposed. Run again.
+- An application with much supporting data is read in parts, one model call each, so a run can take long ([parts and model calls](#long-applications-parts-and-model-calls)). A run which times out proposes nothing.
 
 **Next.** [Approve the proposal](#2-approve-the-proposal-and-read-the-result-back).
+
+### Long applications: parts and model calls
+
+The model reads 2,048 tokens for the prompt and the reply together. A run keeps 448 for the reply and at most 1,552 for the prompt, counting one token for each byte of UTF-8 text. An application whose prompt fits makes one model call. A longer one is split into parts and makes one model call for each part:
+
+- Each supporting-data entry and declared factor goes into a part; one too long for a part is split across parts with a 48-token overlap. Every part repeats the instructions, the single-value items, the items not provided and the newest prior decision id.
+- There is no limit on the number of parts other than the limits on the request. At the largest application the run route accepts (three supporting-data lists of 50 entries of 500 characters, and 50 declared factors with 500-character notes), a run makes about 450 model calls with single-byte text and about 1,300 with three-byte characters when the application id is a UUID, and about 650 and 2,100 with a 128-character ASCII id. The id is repeated in every part, so a long id with non-ASCII characters leaves little room: up to about 3,100 and 9,000 calls, and some such requests are refused with `502` `INSURANCE_UNDERWRITING_AGENT_INFERENCE_FAILED` before any model call.
+- **Practical size.** To stay at 50 calls or fewer with a UUID application id, send at most about 8,000 characters of supporting data with single-byte text (about 3,000 with three-byte characters). More is accepted, but the run may time out, and then nothing is proposed.
+- A part that fails or gives an answer that does not pass validation fails the whole run, and nothing is proposed.
+- With `audit_inference_execution_enabled` on, each model call emits its own audit event.
+
+The parts are combined into one proposal: the most adverse recommendation, the highest score, the higher premium at each end, and everything any part named. No single call saw all the data, so a risk that only adds up across parts may be understated. The first risk flag of the proposal says so, with the number of parts.
 
 ## 2. Approve the proposal and read the result back
 
@@ -63,29 +80,38 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Before approval, run `snippets/illustrative/read-an-application.sh` (curl twin: `snippets/illustrative/read-an-application.sh`) with your `<application-id>`. Both reads answer 404.
+1. Before approval, run `snippets/illustrative/read-an-application.ts` (curl twin: `snippets/illustrative/read-an-application.sh`) with your `<application-id>`. Both reads answer 404.
 
-   `snippets/illustrative/read-an-application.sh`
+   `snippets/illustrative/read-an-application.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
-   APPLICATION_ID="<application-id>"
+   const application_id = "<application-id>";
 
-   curl -sS "$BASE/applications/$APPLICATION_ID" -H "authorization: Bearer $OPERATOR_TOKEN"
-   curl -sS "$BASE/recommendations/$APPLICATION_ID" -H "authorization: Bearer $OPERATOR_TOKEN"
+   for (const path of [`/applications/${encodeURIComponent(application_id)}`, `/recommendations/${encodeURIComponent(application_id)}`]) {
+     const res = await fetch(`${base}${path}`, { headers });
+     const body = await res.json();
+     if (res.status === 404) {
+       // INSURANCE_UNDERWRITING_AGENT_RECORD_NOT_FOUND: nothing is approved yet for this id.
+       console.log(`${path}: not approved yet`);
+       continue;
+     }
+     if (!res.ok) throw new Error(`${res.status} ${body.code}: ${body.error}`);
+     console.log(JSON.stringify(body, null, 2));
+   }
    ```
-2. An admin opens the platform approval queue in the Console, finds the change with your `<pending-change-id>`, checks the recommendation and the narrative, and approves it.
-3. Run `snippets/illustrative/read-an-application.sh` again. The record route returns the stage and the factors with a severity derived from the stored score (below 0.4 `low`, below 0.7 `medium`, otherwise `high`). The recommendation route returns the recommendation and the narrative as `rationale`. The fields are listed in the [reference](api-reference.md#get-applicationsapplication-id).
+2. An admin opens the platform approval queue in the Console, finds the change with your `<pending-change-id>`, checks the recommendation, the risk flags and the narrative, and approves it. A risk flag beginning `Assessed in` means the application was read in parts and its risk may be understated: check the whole application before you approve.
+3. Run `snippets/illustrative/read-an-application.ts` again. The record route returns the stage and the factors with a severity derived from the stored score (below 0.4 `low`, below 0.7 `medium`, otherwise `high`). The recommendation route returns the recommendation, the narrative as `rationale`, the composite score, the conditions and the risk flags. The fields are listed in the [reference](api-reference.md#get-applicationsapplication-id).
 
-**Check.** Both routes answer 200. `created_at` is the time the decision was proposed. Both carry `premium_estimate` and `supporting_data_absent`. The conditions, risk flags and composite score are in the stored record and in no route reply.
+**Check.** Both routes answer 200. `created_at` is the time the decision was proposed. Both carry `premium_estimate` and `supporting_data_absent`. The conditions, risk flags and composite score are on the recommendation route.
 
 **When it goes wrong.**
 
@@ -102,26 +128,51 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Run `snippets/illustrative/run-underwriting.sh` again with the same `<application-id>` and the changed application. The extension reads the application's approved records and shows the model the ids of up to five of them. The narrative has to cite at least one.
+1. Run `snippets/illustrative/run-underwriting.ts` again with the same `<application-id>` and the changed application. The extension reads the application's approved records and shows the model the ids of up to five of them. The narrative has to cite at least one.
 
-   `snippets/illustrative/run-underwriting.sh`
+   `snippets/illustrative/run-underwriting.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
-   APPLICATION_ID="<application-id>"
+   const application_id = "<application-id>";
+   const application = {
+     line: "pc",
+     applicant_name: "Jane Roe",
+     state_code: "CA",
+     coverage_amount: 250000,
+     risk_factors: [{ name: "Prior claim", severity: "medium", notes: "One water-damage claim in 2023" }],
+     // Supporting data comes only here. Leave an item out and the reply names it as absent.
+     supporting_data: { credit_score: 712, claims_history: ["One water-damage claim in 2023"] },
+   };
 
-   curl -sS -X POST "$BASE/applications/$APPLICATION_ID/run" \
-     -H "authorization: Bearer $OPERATOR_TOKEN" \
-     -H "content-type: application/json" \
-     -d '{"line":"pc","applicant_name":"Jane Roe","state_code":"CA","coverage_amount":250000,"risk_factors":[{"name":"Prior claim","severity":"medium","notes":"One water-damage claim in 2023"}],"supporting_data":{"credit_score":712,"claims_history":["One water-damage claim in 2023"]}}'
+   const res = await fetch(`${base}/applications/${encodeURIComponent(application_id)}/run`, {
+     method: "POST",
+     headers,
+     body: JSON.stringify(application),
+   });
+   const body = await res.json();
+
+   if (res.status === 422) {
+     // INSURANCE_UNDERWRITING_AGENT_AGENT_PROVENANCE_VIOLATION: the narrative cited no prior decision. Nothing was proposed; run again.
+     throw new Error(`${body.code}: ${body.error}`);
+   }
+   if (!res.ok) {
+     // 400 K9O_VALIDATION_ERROR; 502 INFERENCE_FAILED, WRITE_FAILED or READ_FAILED. Nothing was proposed.
+     throw new Error(`${res.status} ${body.code}: ${body.error}`);
+   }
+
+   // body.status is always "queued": an admin approves body.pending_change_id in the platform approval queue.
+   // body.supporting_data.absent names what the request did not carry; body.premium_estimate is a range labelled
+   // "estimate for underwriter review, not a rated premium". The underwriter sets the premium.
+   console.log(JSON.stringify(body, null, 2));
    ```
 2. If the answer is `422`, the narrative cited none of those ids and nothing was proposed. Run again.
 3. When it answers 200, an admin approves the new `<pending-change-id>` in the platform approval queue.
@@ -143,42 +194,57 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Run `snippets/illustrative/list-applications.sh` (curl twin: `snippets/illustrative/list-applications.sh`). It reads 50 applications at a time, newest first, and follows `next_cursor` until it is absent. Each entry is the application's newest approved record in the shape of the record route.
+1. Run `snippets/illustrative/list-applications.ts` (curl twin: `snippets/illustrative/list-applications.sh`). It reads 50 applications at a time, newest first, and follows `next_cursor` until it is absent. Each entry is the application's newest approved record in the shape of the record route.
 
-   `snippets/illustrative/list-applications.sh`
+   `snippets/illustrative/list-applications.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
+   // Optional filters: limit (1 to 500, default 50), stage, cursor (the next_cursor of the previous page).
+   let cursor: string | undefined;
+   do {
+     const query = new URLSearchParams({ limit: "50" });
+     if (cursor !== undefined) query.set("cursor", cursor);
 
-   # Optional query: limit (1 to 500, default 50), stage, cursor (the next_cursor of the previous page).
-   curl -sS "$BASE/applications?limit=50" -H "authorization: Bearer $OPERATOR_TOKEN"
+     const res = await fetch(`${base}/applications?${query}`, { headers });
+     const body = await res.json();
+     if (!res.ok) throw new Error(`${res.status} ${body.code}: ${body.error}`);
+
+     for (const item of body.items) console.log(item.application_id, item.line, item.current_stage);
+     cursor = body.next_cursor;
+   } while (cursor !== undefined);
    ```
 2. Set `limit` (1 to 500) to change the page size. Each page holds up to `limit` entries.
 3. Pass `next_cursor` back as `cursor` to read the next page. The cursor is an offset; use a value a previous call returned.
-4. To see which stage follows a stage, run `snippets/illustrative/next-stage.sh` (curl twin: `snippets/illustrative/next-stage.sh`). It answers `from` and `next_stages`.
+4. To see which stage follows a stage, run `snippets/illustrative/next-stage.ts` (curl twin: `snippets/illustrative/next-stage.sh`). It answers `from` and `next_stages`.
 
-   `snippets/illustrative/next-stage.sh`
+   `snippets/illustrative/next-stage.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
+   const stage = "application_received";
 
-   curl -sS "$BASE/stages/application_received/transitions" -H "authorization: Bearer $OPERATOR_TOKEN"
+   const res = await fetch(`${base}/stages/${encodeURIComponent(stage)}/transitions`, { headers });
+   const body = await res.json();
+   if (!res.ok) throw new Error(`${res.status} ${body.code}: ${body.error}`);
+
+   console.log(JSON.stringify(body, null, 2));
    ```
 
 **Check.** An application you approved is listed once, however many records it has. An application with only a pending proposal is not listed.
@@ -199,26 +265,51 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Edit the body of `snippets/illustrative/run-underwriting.sh`:
+1. Edit the body of `snippets/illustrative/run-underwriting.ts`:
 
-   `snippets/illustrative/run-underwriting.sh`
+   `snippets/illustrative/run-underwriting.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
-   APPLICATION_ID="<application-id>"
+   const application_id = "<application-id>";
+   const application = {
+     line: "pc",
+     applicant_name: "Jane Roe",
+     state_code: "CA",
+     coverage_amount: 250000,
+     risk_factors: [{ name: "Prior claim", severity: "medium", notes: "One water-damage claim in 2023" }],
+     // Supporting data comes only here. Leave an item out and the reply names it as absent.
+     supporting_data: { credit_score: 712, claims_history: ["One water-damage claim in 2023"] },
+   };
 
-   curl -sS -X POST "$BASE/applications/$APPLICATION_ID/run" \
-     -H "authorization: Bearer $OPERATOR_TOKEN" \
-     -H "content-type: application/json" \
-     -d '{"line":"pc","applicant_name":"Jane Roe","state_code":"CA","coverage_amount":250000,"risk_factors":[{"name":"Prior claim","severity":"medium","notes":"One water-damage claim in 2023"}],"supporting_data":{"credit_score":712,"claims_history":["One water-damage claim in 2023"]}}'
+   const res = await fetch(`${base}/applications/${encodeURIComponent(application_id)}/run`, {
+     method: "POST",
+     headers,
+     body: JSON.stringify(application),
+   });
+   const body = await res.json();
+
+   if (res.status === 422) {
+     // INSURANCE_UNDERWRITING_AGENT_AGENT_PROVENANCE_VIOLATION: the narrative cited no prior decision. Nothing was proposed; run again.
+     throw new Error(`${body.code}: ${body.error}`);
+   }
+   if (!res.ok) {
+     // 400 K9O_VALIDATION_ERROR; 502 INFERENCE_FAILED, WRITE_FAILED or READ_FAILED. Nothing was proposed.
+     throw new Error(`${res.status} ${body.code}: ${body.error}`);
+   }
+
+   // body.status is always "queued": an admin approves body.pending_change_id in the platform approval queue.
+   // body.supporting_data.absent names what the request did not carry; body.premium_estimate is a range labelled
+   // "estimate for underwriter review, not a rated premium". The underwriter sets the premium.
+   console.log(JSON.stringify(body, null, 2));
    ```
    - `risk_factors`: up to 50 entries of `name`, `severity` (`low`, `medium`, `high`) and an optional `notes` of up to 500 characters. The model reads each one.
    - `coverage_amount`: the requested coverage, 0 or more.
@@ -244,24 +335,36 @@ Create it in the Console (Data > Collections) before the first run. Until it exi
 
 **Steps.**
 
-1. Run `snippets/illustrative/erase-an-application.sh` (curl twin: `snippets/illustrative/erase-an-application.sh`) with `<application-id>`.
+1. Run `snippets/illustrative/erase-an-application.ts` (curl twin: `snippets/illustrative/erase-an-application.sh`) with `<application-id>`.
 
-   `snippets/illustrative/erase-an-application.sh`
+   `snippets/illustrative/erase-an-application.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+   const gatewayUrl = "<gateway-url>";
+   const projectSlug = "<project-slug>";
+   const token = process.env.OPERATOR_TOKEN;
+   if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+   const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
-   APPLICATION_ID="<application-id>"
+   const application_id = "<application-id>";
 
-   # 200 with the counts removed (records and policy terms), 409 when a deletion was queued for approval (the erasure is not complete), 502 to run again.
-   curl -sS -X DELETE "$BASE/applications/$APPLICATION_ID/records" -H "authorization: Bearer $OPERATOR_TOKEN"
+   const res = await fetch(`${base}/applications/${encodeURIComponent(application_id)}/records`, { method: "DELETE", headers });
+   const body = await res.json();
+
+   if (res.status === 409) {
+     // INSURANCE_UNDERWRITING_AGENT_ERASE_QUEUED: an approval policy queued a deletion. The erasure is NOT complete.
+     // Approve the queued change (or lift the policy), then run this file again.
+     throw new Error(body.error);
+   }
+   if (!res.ok) {
+     // K9O_VALIDATION_ERROR (400) or INSURANCE_UNDERWRITING_AGENT_ERASE_FAILED (502): run this file again to continue.
+     throw new Error(`${res.status} ${body.code}: ${body.error}`);
+   }
+
+   console.log(`Removed ${body.deleted} approved record(s) and ${body.deleted_terms} policy term(s) of ${body.application_id}.`);
    ```
 2. Read the counts: `deleted` is the number of approved records removed and `deleted_terms` the number of policy terms removed.
 
@@ -287,26 +390,39 @@ Approve the queued change, or lift the policy, then run the snippet again. Recor
 
 **Steps.**
 
-1. Run `snippets/illustrative/record-a-policy-term.sh` (curl twin: `snippets/illustrative/record-a-policy-term.sh`) with `<policy-id>` and `<application-id>` for each policy.
+1. Run `snippets/illustrative/record-a-policy-term.ts` (curl twin: `snippets/illustrative/record-a-policy-term.sh`) with `<policy-id>` and `<application-id>` for each policy.
 
-   `snippets/illustrative/record-a-policy-term.sh`
+   `snippets/illustrative/record-a-policy-term.ts`
 
    Illustrative: shows the shape of the call. Replace the placeholders for your project.
-   ```sh
-   #!/bin/sh
-   set -eu
+   ```ts
+const gatewayUrl = "<gateway-url>";
+const projectSlug = "<project-slug>";
+const token = process.env.OPERATOR_TOKEN;
+if (token === undefined) throw new Error("Set OPERATOR_TOKEN to an operator token for the project.");
 
-   GATEWAY_URL="<gateway-url>"
-   PROJECT_SLUG="<project-slug>"
-   : "${OPERATOR_TOKEN:?Set OPERATOR_TOKEN to an operator token for the project.}"
+const base = `${gatewayUrl}/@${projectSlug}/extensions/insurance-underwriting-agent/api`;
+const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-   BASE="$GATEWAY_URL/@$PROJECT_SLUG/extensions/insurance-underwriting-agent/api"
+// One policy term. The application must already have an approved underwriting record.
+const term = {
+  policy_id: "<policy-id>",
+  application_id: "<application-id>",
+  line: "pc",
+  state_code: "CA",
+  effective_at: "2026-07-01T00:00:00Z",
+  term_end_at: "2027-06-30T00:00:00Z",
+  status: "active",
+};
 
-   # 200 with the term id, 422 when the application has no approved record, 429 when the install holds 500 terms.
-   curl -sS -X POST "$BASE/policies" \
-     -H "authorization: Bearer $OPERATOR_TOKEN" \
-     -H "content-type: application/json" \
-     -d '{"policy_id":"<policy-id>","application_id":"<application-id>","line":"pc","state_code":"CA","effective_at":"2026-07-01T00:00:00Z","term_end_at":"2027-06-30T00:00:00Z","status":"active"}'
+const res = await fetch(`${base}/policies`, { method: "POST", headers, body: JSON.stringify(term) });
+const body = await res.json();
+
+if (res.status === 422) throw new Error(`${body.code}: the application has no approved underwriting record yet.`);
+if (res.status === 429) throw new Error(`${body.code}: the install holds 500 policy terms.`);
+if (!res.ok) throw new Error(`${res.status} ${body.code}: ${body.error}`);
+
+console.log(`${body.created ? "Recorded" : "Replaced"} term ${body.term_id}.`);
    ```
 2. Read the reply: `created` is `true` for a new term and `false` when you sent the same policy and term end again, which replaces that term. Send `status` `ended` to take a policy out of the count. A renewal has a new `term_end_at` and is a new term.
 3. An admin turns on `scheduled_portfolio_check_enabled` in the install settings and, if the default of 25 percent does not suit, sets `portfolio_concentration_pct` (1 to 100). Both changes need a fresh step-up.
